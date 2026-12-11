@@ -6,15 +6,18 @@ stopped hearing us. The peer says so in every packet (FLAG_UP == "I'm
 hearing you"), and a session that ignores that can sit in UP forever while
 the other end has been DOWN for hours.
 """
+import errno
 import logging
 import socket
+from collections.abc import Iterator
+from typing import Any, cast
 
 import pytest
 
 import sbfd as M
 
 
-def _session(state=M.State.UP, sid=1, **kw):
+def _session(state: M.State = M.State.UP, sid: int = 1, **kw: Any) -> M.Session:
     """A session already established with a peer, ready to receive."""
     cfg = M.SessionConfig(session_id=sid, name="wan1", local_iface=None,
                           peer_host="198.51.100.10", peer_port=3785, **kw)
@@ -23,7 +26,7 @@ def _session(state=M.State.UP, sid=1, **kw):
                      peer_sockaddr=("198.51.100.10", 3785))
 
 
-def _packet(flags, seq=11, sid=1):
+def _packet(flags: int, seq: int = 11, sid: int = 1) -> tuple[int, ...]:
     return (M.MAGIC, M.VERSION, flags, sid, seq, M.now_us(), 0, 0)
 
 
@@ -92,30 +95,30 @@ class _FailingSock:
 
 
 class _OkSock:
-    def __init__(self):
+    def __init__(self) -> None:
         self.sends = 0
 
-    def sendto(self, pkt, dest):
+    def sendto(self, pkt: bytes, dest: Any) -> int:
         self.sends += 1
         return len(pkt)
 
 
 @pytest.fixture
-def clock(monkeypatch):
+def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """A controllable now_s() so rate-limit windows are exact, not timed."""
     t = [1_000.0]
     monkeypatch.setattr(M, "now_s", lambda: t[0])
     return t
 
 
-def _sending_session(sock):
+def _sending_session(sock: Any) -> M.Session:
     sess = _session(state=M.State.UP)
     sess.sock = sock
     sess.last_rx_time = 0.0
     return sess
 
 
-def _warnings(caplog):
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
@@ -160,7 +163,7 @@ def test_send_failures_log_again_after_the_interval_with_a_count(caplog, clock):
 def test_recovered_send_is_logged_and_resets_the_counter(caplog, clock):
     sess = _sending_session(_FailingSock())
     M.send_packet(sess)
-    sess.sock = _OkSock()
+    sess.sock = cast(socket.socket, _OkSock())
 
     with caplog.at_level(logging.INFO):
         M.send_packet(sess)
@@ -182,23 +185,23 @@ def test_successful_sends_log_nothing(caplog, clock):
 # -- Socket self-repair ------------------------------------------------------
 
 @pytest.fixture
-def free_port():
+def free_port() -> int:
     """A port range no one else holds, for real bind() calls."""
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
+    port: int = probe.getsockname()[1]
     probe.close()
     return port - 1          # make_session_socket adds session_id (1)
 
 
 @pytest.fixture
-def rebuildable(free_port):
+def rebuildable(free_port: int) -> Iterator[tuple[M.Session, M.DaemonConfig]]:
     """A session holding a real socket, plus the daemon config that made it."""
     cfg = M.SessionConfig(session_id=1, name="wan1", local_iface=None,
                           peer_host="198.51.100.10", peer_port=3785)
     dcfg = M.DaemonConfig(bind_host="127.0.0.1", bind_port=free_port)
     sess = M.Session(cfg=cfg, state=M.State.UP, state_since=M.now_s())
-    sess.sock = M.make_session_socket(cfg, dcfg.bind_host, dcfg.bind_port)
+    sess.sock, _ = M.make_session_socket(cfg, dcfg.bind_host, dcfg.bind_port)
     yield sess, dcfg
     if sess.sock is not None:
         sess.sock.close()
@@ -376,3 +379,164 @@ def test_second_rebuild_is_refused_after_a_rebuild_at_time_zero(rebuildable, clo
     clock[0] = 30.0
     sess.consecutive_send_errors = M.SEND_ERROR_REBUILD_THRESHOLD
     assert M.maybe_rebuild_socket(sess, dcfg) is False
+
+
+# -- Missing interface -------------------------------------------------------
+#
+# A session pinned to an interface that does not exist must not fall back to
+# kernel routing: the probe would ride whatever WAN holds the default route,
+# so a dead adapter reads as a healthy path for as long as the other WAN is
+# up -- and both "paths" fail together when that WAN does.
+
+MISSING_IFACE = "pfnoif0"
+
+
+def _pinned_cfg(iface: str | None = MISSING_IFACE) -> M.SessionConfig:
+    return M.SessionConfig(session_id=1, name="wan1", local_iface=iface,
+                           peer_host="198.51.100.10", peer_port=3785)
+
+
+def _sock_whose_bind_to_device_fails(err: OSError) -> type[socket.socket]:
+    class Sock(socket.socket):
+        def setsockopt(self, level: int, opt: int, val: Any) -> None:  # type: ignore[override]
+            if opt == 25:
+                raise err
+            return super().setsockopt(level, opt, val)
+    return Sock
+
+
+def test_socket_for_a_missing_interface_reports_it_missing(
+        free_port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stubbed, so the result does not depend on the host's kernel or
+    privileges: unprivileged or non-Linux, the real call fails otherwise."""
+    monkeypatch.setattr(M.socket, "socket", _sock_whose_bind_to_device_fails(
+        OSError(errno.ENODEV, "No such device")))
+    sock, missing = M.make_session_socket(_pinned_cfg(), "127.0.0.1", free_port)
+    sock.close()
+    assert missing is True
+
+
+def test_socket_without_an_interface_is_not_missing(free_port: int) -> None:
+    cfg = _pinned_cfg(iface=None)
+    sock, missing = M.make_session_socket(cfg, "127.0.0.1", free_port)
+    sock.close()
+    assert missing is False
+
+
+def test_bind_permission_error_still_falls_back_to_kernel_routing(free_port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No CAP_NET_RAW (dev box, tests) is not a missing interface: keep the
+    long-standing fallback so the daemon still runs unprivileged."""
+    monkeypatch.setattr(M.socket, "socket", _sock_whose_bind_to_device_fails(
+        PermissionError(errno.EPERM, "Operation not permitted")))
+    sock, missing = M.make_session_socket(_pinned_cfg("lo"), "127.0.0.1", free_port)
+    sock.close()
+    assert missing is False
+
+
+def test_session_with_missing_interface_sends_nothing(clock: list[float]) -> None:
+    sock = _OkSock()
+    sess = _sending_session(sock)
+    sess.iface_missing = True
+
+    M.send_packet(sess)
+
+    assert sock.sends == 0
+    assert sess.consecutive_send_errors == 1
+
+
+def test_missing_interface_is_logged_by_name(caplog: pytest.LogCaptureFixture, clock: list[float]) -> None:
+    sock = _OkSock()
+    sess = _sending_session(sock)
+    sess.cfg.local_iface = MISSING_IFACE
+    sess.iface_missing = True
+
+    with caplog.at_level(logging.WARNING):
+        M.send_packet(sess)
+
+    assert any(MISSING_IFACE in r.getMessage() for r in _warnings(caplog))
+
+
+def test_session_with_missing_interface_ignores_received_packets() -> None:
+    """Replies arriving on another WAN must not keep the session alive."""
+    sess = _session(state=M.State.UP)
+    sess.iface_missing = True
+    before = sess.last_rx_seq
+
+    M.on_rx(sess, _packet(flags=M.FLAG_UP, seq=11), PEER)
+
+    assert sess.last_rx_seq == before
+    assert sess.consecutive_hit == 0
+
+
+def test_session_with_missing_interface_times_out_to_down(clock: list[float]) -> None:
+    sock = _OkSock()
+    sess = _sending_session(sock)
+    sess.iface_missing = True
+    sess.last_rx_time = clock[0]
+
+    for _ in range(sess.cfg.detect_mult + 2):
+        clock[0] += sess.cfg.tx_interval_ms / 1000.0
+        M.send_packet(sess)
+        M.on_rx(sess, _packet(flags=M.FLAG_UP, seq=sess.last_rx_seq + 1), PEER)
+        M.check_timeouts(sess)
+
+    assert sess.state == M.State.DOWN
+
+
+def test_rebuild_rebinds_once_the_interface_returns(rebuildable: tuple[M.Session, M.DaemonConfig], clock: list[float],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    sess, dcfg = rebuildable
+    sess.iface_missing = True
+    sess.consecutive_send_errors = M.SEND_ERROR_REBUILD_THRESHOLD
+    fresh = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    monkeypatch.setattr(M, "make_session_socket", lambda *a: (fresh, False))
+
+    assert M.maybe_rebuild_socket(sess, dcfg) is True
+    assert sess.sock is fresh
+    assert sess.iface_missing is False
+
+
+def test_rebuild_marks_a_vanished_interface_missing(rebuildable: tuple[M.Session, M.DaemonConfig], clock: list[float],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Dec 2026 path: the adapter dropped, sends failed, the rebuild
+    could not bind -- and silently switched the session to another WAN."""
+    sess, dcfg = rebuildable
+    sess.consecutive_send_errors = M.SEND_ERROR_REBUILD_THRESHOLD
+    fresh = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    monkeypatch.setattr(M, "make_session_socket", lambda *a: (fresh, True))
+
+    M.maybe_rebuild_socket(sess, dcfg)
+
+    assert sess.iface_missing is True
+
+
+def test_missing_interface_reaches_the_rebuild_threshold(clock: list[float]) -> None:
+    """Sends refused for a missing interface must count toward a rebuild,
+    or the session would never retry the bind."""
+    sock = _OkSock()
+    sess = _sending_session(sock)
+    sess.iface_missing = True
+
+    for _ in range(M.SEND_ERROR_REBUILD_THRESHOLD):
+        M.send_packet(sess)
+
+    assert sess.consecutive_send_errors >= M.SEND_ERROR_REBUILD_THRESHOLD
+
+
+@pytest.mark.parametrize("placeholder", ["", "0.0.0.0"])
+def test_missing_interface_counts_failures_before_a_peer_is_learned(clock: list[float], placeholder: str) -> None:
+    """A passive session (no configured peer) learns its peer from received
+    packets -- which a missing-interface session drops. Its refused sends must
+    still count, or the bind is never retried and the session stays DOWN
+    after the interface returns."""
+    sock = _OkSock()
+    sess = _sending_session(sock)
+    sess.cfg.peer_host = placeholder
+    sess.peer_sockaddr = None
+    sess.iface_missing = True
+
+    for _ in range(M.SEND_ERROR_REBUILD_THRESHOLD):
+        M.send_packet(sess)
+
+    assert sock.sends == 0
+    assert sess.consecutive_send_errors >= M.SEND_ERROR_REBUILD_THRESHOLD
