@@ -19,6 +19,7 @@ Wire format (32 bytes, network byte order):
 """
 
 import argparse
+import errno
 import json
 import logging
 import os
@@ -113,6 +114,12 @@ class Session:
     # never occurred.
     last_send_error_log: Optional[float] = None
     last_socket_rebuild: Optional[float] = None
+    # local_iface is configured but did not exist when the socket was made.
+    # Such a session neither sends nor listens: falling back to kernel routing
+    # would probe over whichever WAN holds the default route and report this
+    # one healthy. Its refused sends drive the socket rebuild, which retries
+    # the bind until the interface is back.
+    iface_missing: bool = False
 
     # For loss math: track expected vs received over a window
     rx_count_window: int = 0
@@ -145,28 +152,40 @@ def ewma(old: float, new: float, alpha: float = 0.2) -> float:
 
 # -- Socket setup ------------------------------------------------------------
 
-def make_session_socket(cfg: SessionConfig, bind_host: str, bind_port: int) -> socket.socket:
+def make_session_socket(cfg: SessionConfig, bind_host: str,
+                        bind_port: int) -> tuple[socket.socket, bool]:
     """Create a per-session UDP socket bound to a specific interface (if requested).
 
-    SO_BINDTODEVICE requires CAP_NET_RAW (root or capability). On non-Linux or
-    when running as a non-privileged user without the capability, we fall back
-    to no interface binding and let the kernel route by destination.
+    Returns (socket, iface_missing). iface_missing is True when local_iface is
+    set but no such interface exists (ENODEV): the caller must not use that
+    socket to probe, because unbound it would leave over another WAN.
+
+    Any other SO_BINDTODEVICE failure -- chiefly no CAP_NET_RAW, or a
+    non-Linux host -- falls back to no interface binding and lets the kernel
+    route by destination.
     """
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    iface_missing = False
     if cfg.local_iface:
         try:
             s.setsockopt(socket.SOL_SOCKET, 25, cfg.local_iface.encode() + b"\x00")  # SO_BINDTODEVICE = 25
             logging.info("session %s bound to interface %s", cfg.name, cfg.local_iface)
-        except (PermissionError, OSError) as e:
-            logging.warning("session %s: could not bind to %s (%s); using kernel routing",
-                            cfg.name, cfg.local_iface, e)
+        except OSError as e:
+            if e.errno == errno.ENODEV:
+                iface_missing = True
+                logging.warning("session %s: interface %s does not exist; "
+                                "holding the session down until it returns",
+                                cfg.name, cfg.local_iface)
+            else:
+                logging.warning("session %s: could not bind to %s (%s); using kernel routing",
+                                cfg.name, cfg.local_iface, e)
     # Bind to local port so peer can reach us. Each session gets its own port
     # offset by session_id to avoid collisions when multiple sessions share an iface.
     local_port = bind_port + cfg.session_id
     s.bind((bind_host, local_port))
     s.setblocking(False)
-    return s
+    return s, iface_missing
 
 def maybe_rebuild_socket(sess: Session, cfg: DaemonConfig) -> bool:
     """Re-create a session socket whose sends keep failing. Returns True if it did.
@@ -189,7 +208,8 @@ def maybe_rebuild_socket(sess: Session, cfg: DaemonConfig) -> bool:
     # Build the replacement before dropping the incumbent: a duplicate UDP bind
     # is permitted, so there is no window in which the session has no socket.
     try:
-        new_sock = make_session_socket(sess.cfg, cfg.bind_host, cfg.bind_port)
+        new_sock, iface_missing = make_session_socket(sess.cfg, cfg.bind_host,
+                                                      cfg.bind_port)
     except OSError as e:
         logging.warning("session %s: socket rebuild failed: %s", sess.cfg.name, e)
         return False
@@ -198,6 +218,7 @@ def maybe_rebuild_socket(sess: Session, cfg: DaemonConfig) -> bool:
                     sess.cfg.name, sess.consecutive_send_errors)
     old = sess.sock
     sess.sock = new_sock
+    sess.iface_missing = iface_missing
     sess.consecutive_send_errors = 0
     if old is not None:
         try:
@@ -233,6 +254,9 @@ def on_rx(sess: Session, packet: tuple, src_addr: tuple):
     if version != VERSION:
         return
     if sid != sess.cfg.session_id:
+        return
+    if sess.iface_missing:
+        # Arrived over some other WAN; it says nothing about this one.
         return
 
     # Update peer address (handles cellular IP changes)
@@ -308,6 +332,22 @@ def update_loss_ewma(sess: Session):
 
 # -- Tx -----------------------------------------------------------------------
 
+def _note_send_error(sess: Session, e: OSError) -> None:
+    """Count a failed send toward the socket rebuild and log it.
+
+    Network unreachable, EPERM from a filter rule, a socket bound to an
+    interface that has since been reconfigured or removed. Any of these can
+    persist for as long as the process lives, so say so at a level that is
+    actually visible -- rate-limited, since we retry every tick.
+    """
+    sess.consecutive_send_errors += 1
+    now = now_s()
+    if (sess.last_send_error_log is None
+            or now - sess.last_send_error_log >= SEND_ERROR_LOG_INTERVAL_S):
+        sess.last_send_error_log = now
+        logging.warning("session %s: sendto failed: %s (%d failures in a row)",
+                        sess.cfg.name, e, sess.consecutive_send_errors)
+
 def send_packet(sess: Session):
     flags = 0
     # We tell the peer we're UP if WE consider the session UP or INIT (i.e. we're hearing them).
@@ -325,6 +365,16 @@ def send_packet(sess: Session):
         sess.tx_seq, now_us(),
         sess.last_rx_seq, rx_age_us
     )
+
+    # Checked before choosing a destination: a passive session learns its
+    # peer only from packets, which on_rx drops while the interface is
+    # missing, so an early "no peer yet" return would never count a failure
+    # and the bind would never be retried.
+    if sess.iface_missing:
+        _note_send_error(sess, OSError(errno.ENODEV,
+                                       f"interface {sess.cfg.local_iface} is missing; "
+                                       "not probing over another WAN"))
+        return
 
     # Destination: prefer observed peer (tracks cellular IP changes; also
     # the only valid target when peer_host is an unspecified placeholder).
@@ -347,17 +397,7 @@ def send_packet(sess: Session):
     try:
         sess.sock.sendto(pkt, dest)
     except OSError as e:
-        # Network unreachable, EPERM from a filter rule, a socket bound to an
-        # interface that has since been reconfigured. Any of these can persist
-        # for as long as the process lives, so say so at a level that is
-        # actually visible -- rate-limited, since we retry every tick.
-        sess.consecutive_send_errors += 1
-        now = now_s()
-        if (sess.last_send_error_log is None
-                or now - sess.last_send_error_log >= SEND_ERROR_LOG_INTERVAL_S):
-            sess.last_send_error_log = now
-            logging.warning("session %s: sendto failed: %s (%d failures in a row)",
-                            sess.cfg.name, e, sess.consecutive_send_errors)
+        _note_send_error(sess, e)
         return
 
     if sess.consecutive_send_errors:
@@ -548,8 +588,9 @@ def run(cfg: DaemonConfig):
     start_state_listener(cfg)
     sessions = []
     for sc in cfg.sessions:
-        sock = make_session_socket(sc, cfg.bind_host, cfg.bind_port)
-        sess = Session(cfg=sc, sock=sock, window_start=now_s())
+        sock, iface_missing = make_session_socket(sc, cfg.bind_host, cfg.bind_port)
+        sess = Session(cfg=sc, sock=sock, window_start=now_s(),
+                       iface_missing=iface_missing)
         sessions.append(sess)
         logging.info("session %s configured: id=%d peer=%s:%d iface=%s",
                      sc.name, sc.session_id, sc.peer_host, sc.peer_port, sc.local_iface)
