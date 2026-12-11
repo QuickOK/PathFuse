@@ -6,6 +6,7 @@ stopped hearing us. The peer says so in every packet (FLAG_UP == "I'm
 hearing you"), and a session that ignores that can sit in UP forever while
 the other end has been DOWN for hours.
 """
+import errno
 import logging
 import socket
 from collections.abc import Iterator
@@ -395,7 +396,21 @@ def _pinned_cfg(iface: str | None = MISSING_IFACE) -> M.SessionConfig:
                            peer_host="198.51.100.10", peer_port=3785)
 
 
-def test_socket_for_a_missing_interface_reports_it_missing(free_port: int) -> None:
+def _sock_whose_bind_to_device_fails(err: OSError) -> type[socket.socket]:
+    class Sock(socket.socket):
+        def setsockopt(self, level: int, opt: int, val: Any) -> None:  # type: ignore[override]
+            if opt == 25:
+                raise err
+            return super().setsockopt(level, opt, val)
+    return Sock
+
+
+def test_socket_for_a_missing_interface_reports_it_missing(
+        free_port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stubbed, so the result does not depend on the host's kernel or
+    privileges: unprivileged or non-Linux, the real call fails otherwise."""
+    monkeypatch.setattr(M.socket, "socket", _sock_whose_bind_to_device_fails(
+        OSError(errno.ENODEV, "No such device")))
     sock, missing = M.make_session_socket(_pinned_cfg(), "127.0.0.1", free_port)
     sock.close()
     assert missing is True
@@ -411,13 +426,8 @@ def test_socket_without_an_interface_is_not_missing(free_port: int) -> None:
 def test_bind_permission_error_still_falls_back_to_kernel_routing(free_port: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """No CAP_NET_RAW (dev box, tests) is not a missing interface: keep the
     long-standing fallback so the daemon still runs unprivileged."""
-    class NoCapSock(socket.socket):
-        def setsockopt(self, level: int, opt: int, val: Any) -> None:  # type: ignore[override]
-            if opt == 25:
-                raise PermissionError(1, "Operation not permitted")
-            return super().setsockopt(level, opt, val)
-
-    monkeypatch.setattr(M.socket, "socket", NoCapSock)
+    monkeypatch.setattr(M.socket, "socket", _sock_whose_bind_to_device_fails(
+        PermissionError(errno.EPERM, "Operation not permitted")))
     sock, missing = M.make_session_socket(_pinned_cfg("lo"), "127.0.0.1", free_port)
     sock.close()
     assert missing is False
