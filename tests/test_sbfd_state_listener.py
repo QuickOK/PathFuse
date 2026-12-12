@@ -6,7 +6,6 @@ goes on the wire is a cost, not just a detail.
 """
 import http.client
 import json
-import threading
 
 import pytest
 

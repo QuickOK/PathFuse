@@ -9,7 +9,6 @@ import argparse
 import json
 import logging
 import math
-import sys
 import threading
 from collections import deque
 from dataclasses import dataclass, field

@@ -21,12 +21,14 @@ assert _spec is not None
 L = importlib.util.module_from_spec(_spec)
 _loader.exec_module(L)
 
+RUFF: Path = L.RUFF   # the one in .venv/, whatever ROOT a test sets
 ESLINT: Path = L.ESLINT   # the pinned one in node_modules/, whatever ROOT a test sets
 REPO = Path(__file__).resolve().parent.parent   # this checkout, with eslint.config.mjs
 SC_FINDING = ("a.sh:3:1: warning: x appears unused. Verify use (or export if used "
               "externally). [SC2034]\n")
 ES_FINDING = ("\n/repo/ui/app.js\n  1:5  error  'x' is assigned a value but never used  "
               "no-unused-vars\n\n✖ 1 problem (1 error, 0 warnings)\n\n")
+RF_FINDING = "a.py:1:8: F401 [*] `os` imported but unused\nFound 1 error.\n"
 FAILED = "LINT FAILED: findings from {} (above); fix each one, the lint gate has no baseline\n"
 
 
@@ -54,6 +56,21 @@ def test_is_shell_shebang(first: bytes, is_shell: bool) -> None:
     assert L.is_shell_shebang(first) is is_shell
 
 
+@pytest.mark.parametrize("first, is_python", [
+    (b"#!/usr/bin/env python3\n", True),
+    (b"#!/usr/bin/python3 -u\n", True),
+    (b"#!/usr/bin/python3.13\n", True),
+    (b"#!/usr/bin/python\n", True),
+    (b"#!/opt/python3/bin/node\n", False),
+    (b"#!/usr/bin/pythonista\n", False),
+    (b"#!/bin/sh\n", False),
+    (b"import os  # python3\n", False),
+    (b"", False),
+], ids=["env", "flag", "minor", "bare", "directory", "prefix", "sh", "no-shebang", "empty"])
+def test_is_python_shebang(first: bytes, is_python: bool) -> None:
+    assert L.is_python_shebang(first) is is_python
+
+
 def _fake_git(monkeypatch: pytest.MonkeyPatch, root: Path, listed: list[str]) -> None:
     """`git ls-files -z`, run in `root`, lists `listed`."""
     def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -64,7 +81,7 @@ def _fake_git(monkeypatch: pytest.MonkeyPatch, root: Path, listed: list[str]) ->
     monkeypatch.setattr(L, "subprocess", SimpleNamespace(run=run))
 
 
-def test_lint_files_sorts_tracked_files_into_shell_scripts_and_javascript(
+def test_lint_files_sorts_tracked_files_by_language(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     files = {
         "deploy/install.sh": "set -e\n",              # *.sh: a shell script, shebang or not
@@ -75,6 +92,7 @@ def test_lint_files_sorts_tracked_files_into_shell_scripts_and_javascript(
         "tools/NOTES": "bash and sh notes\n",         # extensionless, no shebang
         "tools/setup.cfg": "#!/bin/sh\n",             # a shebang, but an extension
         "ui/app.js": "", "eslint.config.mjs": "", "tests/js/t.js": "", "ui/app.css": "",
+        "sbfd.py": "",
         "ui/vendor/leaflet.js": "",                   # a verbatim upstream release
         "node_modules/eslint/lib/api.js": "",         # dependencies, force-added
         "tools/web/node_modules/x/index.js": "",
@@ -83,20 +101,23 @@ def test_lint_files_sorts_tracked_files_into_shell_scripts_and_javascript(
         p = tmp_path / name
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
-    # gone.sh and gone.js are still in the index but deleted from disk (not yet staged).
-    _fake_git(monkeypatch, tmp_path, [*files, "gone.sh", "gone.js"])
+    # The gone.* files are still in the index but deleted from disk (not yet staged).
+    _fake_git(monkeypatch, tmp_path, [*files, "gone.sh", "gone.js", "gone.py"])
     assert L.lint_files() == (
         ["deploy/a b.sh", "deploy/install.sh", "tools/env-hook", "tools/hook"],
-        ["eslint.config.mjs", "tests/js/t.js", "ui/app.js"])
+        ["eslint.config.mjs", "tests/js/t.js", "ui/app.js"],
+        ["sbfd.py", "tools/py-tool"])
 
 
 def test_lint_files_on_this_repo() -> None:
-    shell, js = L.lint_files()
+    shell, js, py = L.lint_files()
     assert {"scripts/preflight.sh", "deploy/wizard.sh", "scripts/hooks/pre-push",
             "deploy/spool-notify/spool-notify", "deploy/ntfy-control/ntfy-dispatch"} <= set(shell)
     assert "deploy/relay/egress/relay-egress-watchdog" not in shell   # a python shebang
     assert {"ui/app.js", "ui/map.js", "tests/js/test_kpi_exit.js", "eslint.config.mjs"} <= set(js)
     assert [f for f in js if f.startswith("ui/vendor/")] == []
+    assert {"sbfd.py", "scripts/lint.py", "tests/test_lint.py",
+            "deploy/relay/egress/relay-egress-watchdog"} <= set(py)
 
 
 def _found(cmd: str) -> str:
@@ -106,8 +127,9 @@ def _found(cmd: str) -> str:
 def _stub_gate(monkeypatch: pytest.MonkeyPatch,
                outcomes: dict[str, tuple[int, str, str]] | None = None,
                shell: tuple[str, ...] = ("a.sh", "hook"),
-               js: tuple[str, ...] = ("ui/app.js",)) -> list[tuple[list[str], dict[str, Any]]]:
-    """main() over canned file lists, with both tools installed and each tool's run
+               js: tuple[str, ...] = ("ui/app.js",),
+               py: tuple[str, ...] = ("a.py",)) -> list[tuple[list[str], dict[str, Any]]]:
+    """main() over canned file lists, with every tool installed and each tool's run
     answered from `outcomes` (its name -> (rc, stdout, stderr); a clean run by default).
 
     Returns the runs main() made, as (argv, keyword arguments)."""
@@ -118,8 +140,8 @@ def _stub_gate(monkeypatch: pytest.MonkeyPatch,
         rc, out, err = (outcomes or {}).get(Path(argv[0]).name, (0, "", ""))
         return subprocess.CompletedProcess(argv, rc, out, err)
 
-    def lint_files() -> tuple[list[str], list[str]]:
-        return list(shell), list(js)
+    def lint_files() -> tuple[list[str], list[str], list[str]]:
+        return list(shell), list(js), list(py)
 
     monkeypatch.setattr(L, "shutil", SimpleNamespace(which=_found))
     monkeypatch.setattr(L, "lint_files", lint_files)
@@ -128,49 +150,57 @@ def _stub_gate(monkeypatch: pytest.MonkeyPatch,
     return calls
 
 
-def test_main_passes_when_neither_tool_finds_anything_and_runs_both(
+def test_main_passes_when_no_tool_finds_anything_and_runs_them_all(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     calls = _stub_gate(monkeypatch)
     assert L.main([]) == 0
-    assert capsys.readouterr() == ("LINT OK (2 shell scripts, 1 JavaScript file)\n", "")
-    # Both run in the repo root, where eslint.config.mjs is, each with its time limit. A
+    assert capsys.readouterr() == ("LINT OK (2 shell scripts, 1 JavaScript file, 1 Python file)\n", "")
+    # All run in the repo root, where eslint.config.mjs and ruff.toml are, each with its time limit. A
     # warning from ESLint counts as a finding: --max-warnings 0 makes it exit 1.
     assert [(argv, kw["cwd"], kw["timeout"]) for argv, kw in calls] == [
         (["shellcheck", "-f", "gcc", "a.sh", "hook"], L.ROOT, 300),
-        ([str(ESLINT), "--max-warnings", "0", "ui/app.js"], L.ROOT, 300)]
+        ([str(ESLINT), "--max-warnings", "0", "ui/app.js"], L.ROOT, 300),
+        ([str(RUFF), "check", "--no-cache", "--output-format", "concise", "a.py"], L.ROOT, 300)]
 
 
-@pytest.mark.parametrize("tool, finding", [("shellcheck", SC_FINDING), ("eslint", ES_FINDING)],
-                         ids=["shellcheck", "eslint"])
-def test_main_fails_on_a_finding_from_either_tool(
+@pytest.mark.parametrize("tool, finding", [("shellcheck", SC_FINDING), ("eslint", ES_FINDING),
+                                           ("ruff", RF_FINDING)], ids=["shellcheck", "eslint", "ruff"])
+def test_main_fails_on_a_finding_from_any_tool(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
         tool: str, finding: str) -> None:
     calls = _stub_gate(monkeypatch, {tool: (1, finding, "")})
     assert L.main([]) == 1
     assert capsys.readouterr() == (
         "", f"lint: {tool} reports:\n{finding.rstrip()}\n" + FAILED.format(tool))
-    assert len(calls) == 2   # the other tool ran all the same
+    assert len(calls) == 3   # the other tools ran all the same
 
 
-def test_main_prints_the_findings_of_both_tools(
+def test_main_prints_the_findings_of_every_tool(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    _stub_gate(monkeypatch, {"shellcheck": (1, SC_FINDING, ""), "eslint": (1, ES_FINDING, "")})
+    _stub_gate(monkeypatch, {"shellcheck": (1, SC_FINDING, ""), "eslint": (1, ES_FINDING, ""),
+                               "ruff": (1, RF_FINDING, "")})
     assert L.main([]) == 1
     assert capsys.readouterr().err == (f"lint: shellcheck reports:\n{SC_FINDING.rstrip()}\n"
                                        f"lint: eslint reports:\n{ES_FINDING.rstrip()}\n"
-                                       + FAILED.format("shellcheck and eslint"))
+                                       f"lint: ruff reports:\n{RF_FINDING.rstrip()}\n"
+                                       + FAILED.format("shellcheck and eslint and ruff"))
 
 
-@pytest.mark.parametrize("shell, js, ran, ok", [
-    ((), ("ui/app.js",), ["eslint"], "LINT OK (0 shell scripts, 1 JavaScript file)\n"),
-    (("a.sh",), (), ["shellcheck"], "LINT OK (1 shell script, 0 JavaScript files)\n"),
-], ids=["no-shell-scripts", "no-javascript"])
+@pytest.mark.parametrize("shell, js, py, ran, ok", [
+    ((), ("ui/app.js",), ("a.py",), ["eslint", "ruff"],
+     "LINT OK (0 shell scripts, 1 JavaScript file, 1 Python file)\n"),
+    (("a.sh",), (), ("a.py",), ["shellcheck", "ruff"],
+     "LINT OK (1 shell script, 0 JavaScript files, 1 Python file)\n"),
+    (("a.sh",), ("ui/app.js",), (), ["shellcheck", "eslint"],
+     "LINT OK (1 shell script, 1 JavaScript file, 0 Python files)\n"),
+], ids=["no-shell-scripts", "no-javascript", "no-python"])
 def test_a_tool_with_no_files_to_check_is_not_run(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-        shell: tuple[str, ...], js: tuple[str, ...], ran: list[str], ok: str) -> None:
-    # Named no files, eslint lints the whole working directory and shellcheck prints
+        shell: tuple[str, ...], js: tuple[str, ...], py: tuple[str, ...], ran: list[str],
+        ok: str) -> None:
+    # Named no files, eslint and ruff lint the whole working directory and shellcheck prints
     # its usage and fails.
-    calls = _stub_gate(monkeypatch, shell=shell, js=js)
+    calls = _stub_gate(monkeypatch, shell=shell, js=js, py=py)
     assert L.main([]) == 0
     assert [Path(argv[0]).name for argv, _kw in calls] == ran
     assert capsys.readouterr().out == ok
@@ -189,8 +219,10 @@ def test_a_tool_with_no_files_to_check_is_not_run(
      "eslint failed (rc=127): /usr/bin/env: 'node': No such file or directory"),
     ("eslint", (1, "", ""), "eslint failed (rc=1): no output"),
     ("shellcheck", (1, "\n", ""), "shellcheck failed (rc=1): no output"),
+    ("ruff", (2, "", "ruff failed\n  Cause: Required version `==0.17.7` does not match\n"),
+     "ruff failed (rc=2): ruff failed\n  Cause: Required version `==0.17.7` does not match"),
 ], ids=["shellcheck-unreadable-file", "shellcheck-bad-option", "eslint-crash", "eslint-no-node",
-        "eslint-1-silent", "shellcheck-1-blank"])
+        "eslint-1-silent", "shellcheck-1-blank", "ruff-other-version"])
 def test_main_exits_2_when_a_tool_gives_no_verdict(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
         tool: str, result: tuple[int, str, str], msg: str) -> None:
@@ -205,34 +237,41 @@ def test_main_exits_2_when_a_tool_gives_no_verdict(
 @pytest.mark.parametrize("missing, advice", [
     ("shellcheck", "(sudo apt install shellcheck; see MAINTAINING.md)"),
     ("eslint", "in node_modules/ (run `npm ci` in the repo root; see MAINTAINING.md)"),
-], ids=["shellcheck", "eslint"])
+    ("ruff", "in .venv/ (run `.venv/bin/pip install -r requirements-dev.txt`; "
+             "see MAINTAINING.md)"),
+], ids=["shellcheck", "eslint", "ruff"])
 def test_main_exits_2_and_says_how_to_install_a_missing_tool(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
         missing: str, advice: str) -> None:
     """Checked before anything runs: half a gate gives no verdict. Only the pinned ESLint
     counts; one on PATH (Debian's cannot parse `??` or `?.`) is not used."""
     ran, bin_dir = tmp_path / "ran", tmp_path / "bin"
-    pinned = {"shellcheck": bin_dir / "shellcheck", "eslint": tmp_path / "node_modules/.bin/eslint"}
-    # Stand-ins that record a run: every tool but the missing one, and an eslint on PATH.
-    for path in [p for tool, p in pinned.items() if tool != missing] + [bin_dir / "eslint"]:
+    pinned = {"shellcheck": bin_dir / "shellcheck", "eslint": tmp_path / "node_modules/.bin/eslint",
+              "ruff": tmp_path / ".venv/bin/ruff"}
+    # Stand-ins that record a run: every tool but the missing one, and an eslint and a ruff on PATH.
+    for path in [p for tool, p in pinned.items() if tool != missing] + [
+            bin_dir / "eslint", bin_dir / "ruff"]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f'#!/bin/sh\necho {path.name} >> "{ran}"\n')
         path.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.setattr(L, "ESLINT", pinned["eslint"])
+    monkeypatch.setattr(L, "RUFF", pinned["ruff"])
     assert L.main([]) == 2
     assert capsys.readouterr() == ("", f"lint: {missing} is not installed {advice}\n")
     assert not ran.exists()
 
 
-@pytest.mark.parametrize("tool", ["git", "shellcheck", "eslint"])
+@pytest.mark.parametrize("tool", ["git", "shellcheck", "eslint", "ruff"])
 def test_main_exits_2_and_names_a_tool_that_hangs(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
         tool: str) -> None:
     """Each tool runs with a time limit, so a hung one cannot stall preflight."""
-    order, limit = ["git", "shellcheck", "eslint"], {"git": 60, "shellcheck": 300, "eslint": 300}
+    order = ["git", "shellcheck", "eslint", "ruff"]
+    limit = {"git": 60, "shellcheck": 300, "eslint": 300, "ruff": 300}
     (tmp_path / "a.sh").write_text("")
     (tmp_path / "a.js").write_text("")
+    (tmp_path / "a.py").write_text("")
     limits: dict[str, float] = {}
 
     def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -240,7 +279,7 @@ def test_main_exits_2_and_names_a_tool_that_hangs(
         limits[name] = kw["timeout"]
         if name == tool:
             raise subprocess.TimeoutExpired(argv, kw["timeout"])
-        return subprocess.CompletedProcess(argv, 0, "a.sh\0a.js\0" if name == "git" else "", "")
+        return subprocess.CompletedProcess(argv, 0, "a.sh\0a.js\0a.py\0" if name == "git" else "", "")
 
     monkeypatch.setattr(L, "ROOT", tmp_path)
     monkeypatch.setattr(L, "shutil", SimpleNamespace(which=_found))
@@ -278,8 +317,8 @@ def test_main_exits_2_when_git_cannot_be_run(
         "lint: git could not be run: [Errno 2] No such file or directory: 'git'\n")
 
 
-def _one_js_file() -> tuple[list[str], list[str]]:
-    return [], ["ui/app.js"]
+def _one_js_file() -> tuple[list[str], list[str], list[str]]:
+    return [], ["ui/app.js"], []
 
 
 @pytest.mark.parametrize("tool", ["git", "eslint"])
@@ -312,11 +351,11 @@ def test_main_exits_2_when_a_tool_cannot_be_executed(
 def test_main_runs_the_tools_in_the_repo_root_end_to_end(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str]) -> None:
-    """Real git and real processes, with stand-ins for the two linters that record where
+    """Real git and real processes, with stand-ins for the linters that record where
     and how they were run."""
     repo, bin_dir, log = tmp_path / "repo", tmp_path / "bin", tmp_path / "calls"
     for name, text in [("run.sh", ""), ("hook", "#!/bin/bash\n"), ("ui/app.js", ""),
-                       ("README.md", "")]:
+                       ("a.py", ""), ("README.md", "")]:
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -324,16 +363,19 @@ def test_main_runs_the_tools_in_the_repo_root_end_to_end(
     bin_dir.mkdir()
     for name, script in [("shellcheck", "echo 'run.sh:1:1: note: a stand-in finding [SC0000]'"
                                         "\nexit 1"),
-                         ("eslint", "exit 0")]:
+                         ("eslint", "exit 0"), ("ruff", "exit 0")]:
         (bin_dir / name).write_text(f'#!/bin/sh\necho "{name} $(pwd -P) $*" >> "{log}"\n{script}\n')
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(L, "ROOT", repo)
     monkeypatch.setattr(L, "ESLINT", bin_dir / "eslint")
+    monkeypatch.setattr(L, "RUFF", bin_dir / "ruff")
     assert L.main([]) == 1
     where = repo.resolve()
     assert log.read_text().splitlines() == [f"shellcheck {where} -f gcc hook run.sh",
-                                            f"eslint {where} --max-warnings 0 ui/app.js"]
+                                            f"eslint {where} --max-warnings 0 ui/app.js",
+                                            f"ruff {where} check --no-cache --output-format "
+                                            "concise a.py"]
     assert capsys.readouterr().err == (
         "lint: shellcheck reports:\nrun.sh:1:1: note: a stand-in finding [SC0000]\n"
         + FAILED.format("shellcheck"))
@@ -369,6 +411,31 @@ def test_eslint_report_from_the_real_tool_counts_a_warning(
         report = L.eslint_report(["clean.js", name])
         assert f"{tmp_path / name}\n  1:5  {level}  'unused' is assigned a value but never used" \
             in report, report
+
+
+@pytest.mark.skipif(not RUFF.exists(), reason="ruff is not installed (requirements-dev.txt)")
+def test_ruff_report_applies_the_repo_config_to_every_python_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real ruff with the repo's ruff.toml: a rule from each selected group is found, in
+    an extensionless script too, and a style finding (two statements on a line) is not."""
+    shutil.copy(REPO / "ruff.toml", tmp_path)
+    (tmp_path / "clean.py").write_text("x = 1; y = 2\n")
+    (tmp_path / "tool").write_text("#!/usr/bin/env python3\nimport os\n")          # F
+    (tmp_path / "bugs.py").write_text("def f(a=[]):\n    return a\n"               # B
+                                      "class C:\n    def __init__(self):\n"
+                                      "        return 1\n")                        # PLE
+    monkeypatch.setattr(L, "ROOT", tmp_path)
+    assert L.ruff_report(["clean.py"]) == ""
+    report = L.ruff_report(["bugs.py", "clean.py", "tool"])
+    assert re.findall(r"^(\S+?):\d+:\d+: (\w+)", report, re.M) == [
+        ("bugs.py", "B006"), ("bugs.py", "PLE0101"), ("tool", "F401")], report
+
+
+def test_ruff_is_pinned_to_the_same_version_in_both_files() -> None:
+    config = re.search(r'^required-version = "==([\d.]+)"$',
+                       (REPO / "ruff.toml").read_text(), re.M)
+    dev = re.search(r"^ruff==([\d.]+)$", (REPO / "requirements-dev.txt").read_text(), re.M)
+    assert config and dev and config[1] == dev[1]
 
 
 # eslint.config.mjs itself: the pinned ESLint, run in the repo root as the gate runs it, on
@@ -419,7 +486,7 @@ def test_repo_eslint_config_ignores_ui_vendor() -> None:
 
 def test_preflight_runs_the_lint_gate() -> None:
     preflight = (Path(__file__).resolve().parent.parent / "scripts/preflight.sh").read_text()
-    assert '\necho "== lint: shellcheck + eslint =="\n"$PY" scripts/lint.py || fail=1\n' \
+    assert '\necho "== lint: shellcheck + eslint + ruff =="\n"$PY" scripts/lint.py || fail=1\n' \
         in preflight
 
 

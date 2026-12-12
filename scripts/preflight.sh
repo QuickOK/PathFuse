@@ -17,7 +17,7 @@ echo "== deploy render --check =="
 echo "== types: pyright + mypy against scripts/typecheck-baseline.json =="
 "$PY" scripts/typecheck.py || fail=1
 
-echo "== lint: shellcheck + eslint =="
+echo "== lint: shellcheck + eslint + ruff =="
 "$PY" scripts/lint.py || fail=1
 
 echo "== gate: no deployment vocabulary =="

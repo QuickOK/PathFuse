@@ -89,7 +89,7 @@ def resolve_ratio(text):
         try:
             a, b = parse_ratio(s)
         except (ValueError, AttributeError):
-            raise ValueError(f"{s!r} is not a ratio like '8:2'")
+            raise ValueError(f"{s!r} is not a ratio like '8:2'") from None
         if not validate_ratio(a, b):
             raise ValueError(f"{s!r} out of bounds (a>=1, b>=0, a+b<=254)")
         return format_ratio(a, b)
@@ -97,7 +97,7 @@ def resolve_ratio(text):
         pct = float(s[:-1] if s.endswith("%") else s)
     except ValueError:
         raise ValueError(
-            f"{s!r} is not a ratio like '8:2' or a percent like '5%'")
+            f"{s!r} is not a ratio like '8:2' or a percent like '5%'") from None
     if not (0.0 <= pct <= 100.0):
         raise ValueError(f"percent must be 0..100, got {pct:g}")
     best_rung, best_dist = None, None

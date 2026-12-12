@@ -28,7 +28,7 @@ def parse_fec_rx_line(msg):
     m = _RX_RE.search(msg)
     if not m:
         return None
-    return dict(zip(_RX_FIELDS, (int(x) for x in m.groups())))
+    return dict(zip(_RX_FIELDS, (int(x) for x in m.groups()), strict=True))
 
 
 def parse_report_line(msg):

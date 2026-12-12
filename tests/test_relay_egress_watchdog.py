@@ -101,7 +101,7 @@ class FakeIp:
         if self.fail & set(argv):
             return False, "RTNETLINK answers: simulated failure"
         op, dst = argv[1], argv[2]
-        kv = dict(zip(argv[3::2], argv[4::2]))
+        kv = dict(zip(argv[3::2], argv[4::2], strict=False))
         metric = int(kv.get("metric", 0))
         if dst != "default" and dst.endswith("/32"):
             dst = dst[:-3]      # the kernel lists host routes without /32
@@ -1995,7 +1995,7 @@ def _load_deadman():
     """Load the dead-man module lazily so a broken script doesn't break test collection.
     It reads its record where the autouse deadman_record fixture put the actuator's."""
     D = _load("relay_egress_deadman", "relay-egress-deadman")
-    setattr(D, "DEADMAN_RECORD", M.DEADMAN_RECORD)   # a plain assignment upsets pyright
+    setattr(D, "DEADMAN_RECORD", M.DEADMAN_RECORD)   # noqa: B010 -- a plain assignment upsets pyright
     return D
 
 
