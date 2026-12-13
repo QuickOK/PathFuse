@@ -169,7 +169,7 @@
     "pyright": 29
   },
   "tests/test_sbfd_session.py": {
-    "pyright": 211
+    "pyright": 173
   },
   "tests/test_sbfd_state_listener.py": {
     "pyright": 43
