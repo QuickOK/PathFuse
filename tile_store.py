@@ -90,7 +90,7 @@ def bbox(tile):
         try:
             idx = _B32_INDEX[c]
         except KeyError:
-            raise ValueError(f"not a geohash: {tile!r}")
+            raise ValueError(f"not a geohash: {tile!r}") from None
         for shift in (4, 3, 2, 1, 0):
             bit = (idx >> shift) & 1
             interval = lon_i if even else lat_i

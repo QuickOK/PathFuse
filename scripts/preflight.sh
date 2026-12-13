@@ -5,6 +5,9 @@
 # Used directly (`scripts/preflight.sh`) and by the pre-push hook (scripts/hooks/pre-push).
 set -uo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)" || exit 1   # repo root
+# A push from a linked worktree runs the hook with GIT_DIR set. The tests' own `git init` and
+# `git add` in temp folders would then write to this repository instead.
+while IFS= read -r v; do unset "$v"; done < <(git rev-parse --local-env-vars)
 PY=".venv/bin/python"; [ -x "$PY" ] || PY="python3"
 fail=0
 
@@ -17,7 +20,7 @@ echo "== deploy render --check =="
 echo "== types: pyright + mypy against scripts/typecheck-baseline.json =="
 "$PY" scripts/typecheck.py || fail=1
 
-echo "== lint: shellcheck + eslint =="
+echo "== lint: shellcheck + eslint + ruff =="
 "$PY" scripts/lint.py || fail=1
 
 echo "== gate: no deployment vocabulary =="

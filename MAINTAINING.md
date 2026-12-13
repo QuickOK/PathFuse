@@ -8,7 +8,7 @@ deployment consumes this repo via the deploy kit — it does not have its own di
 ```bash
 cd /path/to/PathFuse
 # ... edit code / templates / docs ...
-.venv/bin/python -m pytest -q          # (first time: python3 -m venv .venv && .venv/bin/pip install pytest)
+.venv/bin/python -m pytest -q          # (first time: python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt)
 scripts/preflight.sh                    # tests + render check + types + lint + sanitization + secret scan
 git add -A && git commit -m "fix: ..."  # or feat: / docs: / refactor: / test:
 git push origin main
@@ -69,7 +69,9 @@ upgrading either re-checks the gate's rule against it.
 `scripts/preflight.sh` also runs `scripts/lint.py`: ShellCheck over every tracked shell script
 (`*.sh`, plus extensionless files with a `sh` or `bash` shebang) and ESLint over the tracked
 JavaScript (`*.js` and `*.mjs`, but not `ui/vendor/`), configured by `eslint.config.mjs`:
-ESLint's recommended rules, no style rules. There is no baseline: any finding fails the gate,
+ESLint's recommended rules, no style rules. It also runs ruff over the tracked Python (`*.py`,
+plus extensionless files with a `python` shebang), configured by `ruff.toml`: the rules that find
+bugs (pyflakes, bugbear, pylint's errors), no style rules. There is no baseline: any finding fails the gate,
 an ESLint warning included. Run it alone with `scripts/lint.py`; like the type gate it sees
 tracked files only, so `git add` a new script first.
 
@@ -77,10 +79,12 @@ To install: `sudo apt install shellcheck` once per machine, and `npm ci` in the 
 per clone (ESLint 10 needs Node 20.19+, 22.13+ or 24+). `npm ci` installs the versions pinned in
 `package.json` and `package-lock.json` into `node_modules/` (gitignored). The gate runs that
 ESLint only, never one on PATH: Debian's is too old to parse the `??` and `?.` the UI uses.
+Ruff comes with `.venv/bin/pip install -r requirements-dev.txt`. Its version is pinned there and in
+`ruff.toml`, which makes any other version refuse to run; change both together.
 
 When a finding is intended, silence that one line and say why in a comment: a
-`# shellcheck disable=SCxxxx` line directly above it, or
-`// eslint-disable-next-line <rule> -- <why>`.
+`# shellcheck disable=SCxxxx` line directly above it,
+`// eslint-disable-next-line <rule> -- <why>`, or `# noqa: <rule> -- <why>` at the end of the line.
 
 ## The rules the gate enforces (keep the repo public-safe)
 - **Generic vocabulary only.** No deployment-specific names (provider / ISP / host / hardware

@@ -10,7 +10,6 @@ reaped by an idle timeout, or dropped when the relay daemon restarted -- still
 looks usable from this side. These tests cover the reuse and that recovery,
 against real servers rather than a mocked transport.
 """
-import http.client
 import json
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

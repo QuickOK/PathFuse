@@ -1,0 +1,8 @@
+# The Python lint gate (scripts/lint.py): rules that find bugs, no style rules.
+# The version is pinned so the gate finds the same things on every machine.
+required-version = "==0.17.7"
+target-version = "py311"
+
+[lint]
+# pyflakes, syntax errors, flake8-bugbear, pylint errors
+select = ["F", "E9", "B", "PLE"]
