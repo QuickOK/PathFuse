@@ -1,0 +1,4 @@
+# Development tools for the repo's .venv; nothing here ships to a node.
+# ruff: keep equal to required-version in ruff.toml.
+pytest
+ruff==0.17.7

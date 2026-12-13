@@ -947,7 +947,7 @@ def test_switch_that_removed_the_other_wan_too_still_reports():
     # the maintained WAN *and* another one — a strictly WORSE event than the
     # reboot it was excusing. Only the maintained WAN being the SOLE member
     # removed from the active set is the reboot.
-    clk, wclk = FakeClock(), FakeClock()
+    wclk = FakeClock()
     win = {"wan": "wan2", "until": wclk.t + 600}
     for to in ([], ["wan3"]):
         d = seeded(FakeClock(), FakeClock(), switch_hold_s=0.0)
@@ -2477,7 +2477,7 @@ def test_egress_observe_does_not_wait_for_a_stalled_record_disk(tmp_path, monkey
             for e in evs:
                 n.notify(e)
             handed += want
-            assert wait_for(lambda: _handed(log) == handed), step
+            assert wait_for(lambda want=handed[:]: _handed(log) == want), step
             if handed:                         # the keeper is stuck in the first fallback's write
                 assert entered.wait(5), step
         n.stop()                               # and the worker has run every on_sent

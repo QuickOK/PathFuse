@@ -83,7 +83,7 @@ class Simulator:
         switches = []
         prev_ts = ticks[0][0]
 
-        for i, (ts, eff, rtt, loss) in enumerate(ticks):
+        for ts, eff, rtt, loss in ticks:
             elapsed = max(0.0, ts - prev_ts)
             if master == self.configured_master:
                 time_on_configured += elapsed

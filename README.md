@@ -43,7 +43,7 @@ degrade which link and raises the FEC floor before arrival; see
 
 ```bash
 git clone git@github.com:QuickOK/PathFuse.git && cd PathFuse
-python3 -m venv .venv && .venv/bin/pip install pytest
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest -q            # full suite should pass
 
 # preview the status UI against synthesized state (no privileges, no network writes):
