@@ -47,14 +47,22 @@ def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
 def shebang_program(first: bytes) -> bytes:
     """The program a file's first line runs it with, without its directory; b"" for none.
 
-    It is the program the line names (after env and env's options): b"bash" for
-    `#! /bin/bash -e` and `#!/usr/bin/env -S bash -e`.
+    It is the program the line names, after env with its options and NAME=VALUE
+    assignments: b"bash" for `#! /bin/bash -e`, `#!/usr/bin/env -S bash -e` and
+    `#!/usr/bin/env -S -u X LANG=C bash`.
     """
     if not first.startswith(b"#!"):
         return b""
     words = first[2:].split()
     if words and words[0].rsplit(b"/", 1)[-1] == b"env":
-        words = [w for w in words[1:] if not w.startswith(b"-")]
+        rest, words = words[1:], []
+        while rest:
+            w = rest.pop(0)
+            if w in (b"-u", b"--unset", b"-C", b"--chdir"):   # their value is the next word
+                rest = rest[1:]
+            elif not (w.startswith(b"-") or b"=" in w):
+                words = [w, *rest]
+                break
     return words[0].rsplit(b"/", 1)[-1] if words else b""
 
 

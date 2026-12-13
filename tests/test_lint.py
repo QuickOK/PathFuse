@@ -63,10 +63,15 @@ def test_is_shell_shebang(first: bytes, is_shell: bool) -> None:
     (b"#!/usr/bin/python\n", True),
     (b"#!/opt/python3/bin/node\n", False),
     (b"#!/usr/bin/pythonista\n", False),
+    (b"#!/usr/bin/env -S PYTHONPATH=. python3\n", True),        # env's assignments come first
+    (b"#!/usr/bin/env -S -u PYTHONHOME python3 -I\n", True),    # -u takes the next word
+    (b"#!/usr/bin/env -S -C python3 bash\n", False),            # so does -C: python3 is its folder
+    (b"#!/usr/bin/env A=1 B=2\n", False),                       # env with no program
     (b"#!/bin/sh\n", False),
     (b"import os  # python3\n", False),
     (b"", False),
-], ids=["env", "flag", "minor", "bare", "directory", "prefix", "sh", "no-shebang", "empty"])
+], ids=["env", "flag", "minor", "bare", "directory", "prefix", "env-assignment", "env-unset",
+        "env-chdir", "env-no-program", "sh", "no-shebang", "empty"])
 def test_is_python_shebang(first: bytes, is_python: bool) -> None:
     assert L.is_python_shebang(first) is is_python
 
