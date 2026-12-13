@@ -490,6 +490,25 @@ def test_preflight_runs_the_lint_gate() -> None:
         in preflight
 
 
+def test_preflight_hides_the_hook_s_git_variables_from_the_tests(tmp_path: Path) -> None:
+    """A push from a linked worktree sets GIT_DIR for the hook. Left set, the `git init` and
+    `git add` that tests run in temp folders write to the repository being pushed."""
+    repo, seen = tmp_path / "repo", tmp_path / "seen"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(REPO / "scripts/preflight.sh", repo / "scripts")
+    python = repo / ".venv/bin/python"   # stands in for pytest and every other gate
+    python.parent.mkdir(parents=True)
+    python.write_text(f'#!/bin/sh\nenv >> "{seen}"\n')
+    python.chmod(0o755)
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True, env=clean)
+    subprocess.run(["bash", "scripts/preflight.sh"], cwd=repo, capture_output=True, timeout=60,
+                   env={**clean, "GIT_DIR": str(repo / ".git"), "GIT_INDEX_FILE": "elsewhere",
+                        "GIT_WORK_TREE": str(repo)})
+    names = {line.split("=", 1)[0] for line in seen.read_text().splitlines()}
+    assert "PATH" in names and not names & {"GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"}
+
+
 def test_package_json_pins_each_dev_tool_and_the_lockfile_installs_those_versions() -> None:
     """A pin loosened to a range floats with the next `npm install`, and a lockfile out of
     step with the pins installs another version: the type baseline's counts are the pinned
