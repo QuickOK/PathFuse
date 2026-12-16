@@ -3,6 +3,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import hotspot_watchdog as W
 
 BAD_PRIV = W.Sample(wan_private=True, wan_bfd_up=False, peer_bfd_up=True)
@@ -976,3 +978,65 @@ def test_save_policy_state_reports_failure(tmp_path):
     (tmp_path / "blocked").write_text("not a directory")
     cfg.state_path = str(tmp_path / "blocked" / "state.json")
     assert W._save_policy_state(cfg, p) is False
+
+
+def _carrier_up(*a: object, **k: object) -> bool:
+    return True
+
+
+def _set_peer(cfg: W.WdConfig, state: str) -> None:
+    d = _json.loads(Path(cfg.sbfd_state_path).read_text())
+    d["sessions"]["b"]["state"] = state
+    Path(cfg.sbfd_state_path).write_text(_json.dumps(d))
+
+
+def test_scheduled_reboot_rechecks_the_peer_after_login(tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Finding the admin UI can take tens of seconds once it has to fail over
+    # between addresses. If the peer WAN dropped in that time, the restart
+    # would take out the last standing WAN: check it again right before.
+    cfg: W.WdConfig = sched_cfg(tmp_path)
+    monkeypatch.setattr(W, "read_carrier", _carrier_up)
+
+    class PeerDropsDuringLogin(_StubClient):
+        def login(self, pw: str) -> bool:
+            _set_peer(cfg, "DOWN")
+            return True
+
+    c = PeerDropsDuringLogin()
+    issued, reason = W.scheduled_reboot(cfg, c, 1000.0)
+    assert issued is False and c.rebooted is False
+    assert "refusing to disturb the last standing WAN" in reason
+
+
+def test_scheduled_reboot_recheck_ages_the_state_by_the_time_spent(tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The re-check must judge the sbfd state at the CURRENT time: reusing the
+    # start time would make a state file that went stale during the attempt
+    # still look fresh.
+    cfg: W.WdConfig = sched_cfg(tmp_path)
+    monkeypatch.setattr(W, "read_carrier", _carrier_up)
+    clock: list[float] = [500.0]
+    monkeypatch.setattr(W.time, "monotonic", lambda: clock[0])
+
+    class SlowLogin(_StubClient):
+        def login(self, pw: str) -> bool:
+            clock[0] += cfg.state_max_age_s + 1
+            return True
+
+    c = SlowLogin()
+    issued, reason = W.scheduled_reboot(cfg, c, 1000.0)
+    assert issued is False and c.rebooted is False
+    assert "not UP (=None)" in reason
+
+
+def test_scheduled_reboot_not_posted_reason_does_not_guess_the_cause(tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # NOT_POSTED has more than one cause (no security token, or the admin UI
+    # moved after login): the reason must not name just one of them.
+    cfg: W.WdConfig = sched_cfg(tmp_path)
+    monkeypatch.setattr(W, "read_carrier", _carrier_up)
+    c = _StubClient(reboot_outcome=W.REBOOT_NOT_POSTED)
+    _issued, reason = W.scheduled_reboot(cfg, c, 1000.0)
+    assert "never sent" in reason
+    assert "moved" in reason and "token" in reason

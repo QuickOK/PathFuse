@@ -42,7 +42,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import notify as notify_mod
 from netgear_api import (  # noqa: F401 — re-exported: tests and callers use
@@ -481,7 +481,17 @@ def take_sample(cfg, now) -> Sample:
                   peer_bfd_up=peer_up, wan_carrier=read_carrier(cfg.iface))
 
 
-def _scheduled_reboot_verbose(cfg: WdConfig, client, now: float):
+def _peer_refusal(cfg: WdConfig, now: float) -> Optional[str]:
+    """Why the peer WAN rules a reboot out (not known to be UP), else None."""
+    _wan_up, peer_up = read_bfd_states(cfg.sbfd_state_path, cfg.iface,
+                                       cfg.peer_iface, now, cfg.state_max_age_s)
+    if peer_up is not True:
+        return (f"peer {cfg.peer_iface} is not UP (={peer_up}) — "
+                f"refusing to disturb the last standing WAN")
+    return None
+
+
+def _scheduled_reboot_verbose(cfg: WdConfig, client: Any, now: float):
     """Implementation shared by scheduled_reboot() and the CLI. Returns
     (issued, reason, code) where `code` is the --scheduled-reboot exit code
     documented in the module docstring: EXIT_ISSUED, EXIT_UNTOUCHED,
@@ -505,15 +515,13 @@ def _scheduled_reboot_verbose(cfg: WdConfig, client, now: float):
         licence to go and reboot the other WAN while this one is on its way
         down. So: EXIT_ATTEMPTED_UNKNOWN, and let the link settle it.
     """
+    t0 = time.monotonic()
     if read_carrier(cfg.iface) is False:
         return (False, f"{cfg.iface} has no carrier — admin API unreachable",
                 EXIT_SKIPPED)
-    _wan_up, peer_up = read_bfd_states(cfg.sbfd_state_path, cfg.iface,
-                                       cfg.peer_iface, now, cfg.state_max_age_s)
-    if peer_up is not True:
-        return (False, (f"peer {cfg.peer_iface} is not UP (={peer_up}) — "
-                        f"refusing to disturb the last standing WAN"),
-                EXIT_SKIPPED)
+    refusal = _peer_refusal(cfg, now)
+    if refusal is not None:
+        return False, refusal, EXIT_SKIPPED
     if cfg.dry_run:
         return False, "dry-run: would reboot", EXIT_SKIPPED
     if client.fetch_model() is None:
@@ -526,13 +534,21 @@ def _scheduled_reboot_verbose(cfg: WdConfig, client, now: float):
                 EXIT_UNTOUCHED)
     if not client.login(pw):
         return False, "login rejected — check the admin secret", EXIT_UNTOUCHED
+    # Check the peer again: reaching the admin UI can take tens of seconds when
+    # it has to fail over between addresses, and the peer may have dropped in
+    # that time. Judge the state at the time NOW (start time + time spent), or a
+    # state file that went stale meanwhile would still look fresh. This narrows
+    # the window; nothing can close it completely.
+    refusal = _peer_refusal(cfg, now + (time.monotonic() - t0))
+    if refusal is not None:
+        return False, refusal, EXIT_SKIPPED
     outcome = client.reboot_ex()
     if outcome == REBOOT_NOT_POSTED:
         # The restart never left this box, so wan1 is exactly where it was. Say
         # so plainly: the caller would otherwise spend the whole recovery
         # deadline watching for a carrier drop that can never come.
-        return (False, "no security token — the restart was never sent",
-                EXIT_UNTOUCHED)
+        return (False, "the restart was never sent (no security token, or the "
+                       "admin UI moved after login)", EXIT_UNTOUCHED)
     if outcome == REBOOT_UNKNOWN:
         return (False, "reboot POST was attempted but its outcome is UNKNOWN "
                        "(no usable response) — the hotspot may well have taken "
@@ -541,7 +557,7 @@ def _scheduled_reboot_verbose(cfg: WdConfig, client, now: float):
     return True, "reboot issued", EXIT_ISSUED
 
 
-def scheduled_reboot(cfg: WdConfig, client, now: float) -> Tuple[bool, str]:
+def scheduled_reboot(cfg: WdConfig, client: Any, now: float) -> Tuple[bool, str]:
     """One-shot, guarded reboot for the daily maintenance window.
 
     Deliberately does NOT read or write the daemon's policy state: a scheduled
