@@ -10,12 +10,123 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Union, cast
 
 log = logging.getLogger("netgear_api")
 
 REBOOT_NOT_POSTED = "not_posted"
 REBOOT_UNKNOWN = "unknown"
 REBOOT_CONFIRMED = "confirmed"
+
+
+AdminUrls = Union[str, Sequence[str]]
+
+
+def is_rfc1918(ip: str) -> bool:
+    """True for the three RFC1918 blocks (10/8, 172.16/12, 192.168/16).
+
+    Written as integer octet tests rather than ip_network literals because the
+    repo's push gate rejects IP literals outside the RFC-reserved example
+    ranges. Deliberately NOT ipaddress.is_private: that also matches the
+    100.64/10 shared-address block, which is exactly what a healthy cellular
+    WAN gets from carrier-grade NAT — treating it as "private" would reboot a
+    working link."""
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        a, b = int(parts[0]), int(parts[1])
+    except ValueError:
+        return False
+    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+
+def normalize_admin_urls(value: object) -> List[str]:
+    """The config's admin_url: one URL, or a non-empty list of them tried in
+    order. The hotspot serves its admin UI at a different address in each mode
+    (NAT: the LAN gateway; IP passthrough: a separate management address), so
+    a config lists one per mode. Returns them without trailing slashes, deduped,
+    in order. Raises ValueError for anything else."""
+    items: List[object]
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, list):
+        items = list(cast(List[object], value))
+    else:
+        raise ValueError("admin_url must be a URL or a non-empty list of URLs")
+    out: List[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"admin_url entries must be non-empty strings, "
+                             f"not {item!r}")
+        url = item.strip().rstrip("/")
+        if url not in out:
+            out.append(url)
+    if not out:
+        raise ValueError("admin_url must name at least one URL")
+    return out
+
+
+def describe_admin_urls(value: AdminUrls, iface: str) -> str:
+    """Every address the client tries, for an operator-facing message."""
+    return (" or ".join(normalize_admin_urls(value))
+            + f" (or any address found on {iface})")
+
+
+def _ip_json(runner: Callable[..., Any], argv: List[str]) -> List[Any]:
+    """`ip -j ...` output as a list; [] when ip fails or prints no list."""
+    try:
+        out = runner(argv, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning("%s failed: %s", " ".join(argv), e)
+        return []
+    if out.returncode != 0:
+        return []
+    try:
+        data: Any = json.loads(out.stdout)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    return cast(List[Any], data) if isinstance(data, list) else []
+
+
+def _str_field(entry: Any, key: str) -> Optional[str]:
+    """entry[key] when entry is a JSON object and that field is a string."""
+    if not isinstance(entry, dict):
+        return None
+    value = cast(Dict[str, Any], entry).get(key)
+    return value if isinstance(value, str) else None
+
+
+def discover_admin_urls(iface: str,
+                        runner: Callable[..., Any] = subprocess.run) -> List[str]:
+    """Admin addresses the kernel shows for the hotspot on `iface`.
+
+    NAT mode: the hotspot IS the default gateway, so a private gateway is its
+    admin address. IP passthrough: the gateway is the carrier's public one, but
+    the hotspot answers ARP for its management address with the same link-layer
+    address, so a private neighbour sharing the gateway's lladdr is the hotspot
+    too. A neighbour entry exists only once something has talked to it, so this
+    is a fallback behind the configured list, never a replacement for it."""
+    routes = _ip_json(runner, ["ip", "-j", "-4", "route", "show", "default",
+                               "dev", iface])
+    neigh = _ip_json(runner, ["ip", "-j", "-4", "neigh", "show", "dev", iface])
+    gw = next((g for g in (_str_field(r, "gateway") for r in routes) if g),
+              None)
+    if gw is None:
+        return []
+    macs: Dict[str, str] = {}
+    for n in neigh:
+        dst, mac = _str_field(n, "dst"), _str_field(n, "lladdr")
+        if dst and mac:
+            macs[dst] = mac.lower()
+    hosts: List[str] = []
+    if is_rfc1918(gw):
+        hosts.append(gw)
+    gw_mac = macs.get(gw)
+    if gw_mac:
+        hosts += [dst for dst, mac in macs.items()
+                  if mac == gw_mac and is_rfc1918(dst) and dst not in hosts]
+    return [f"http://{h}" for h in hosts]
 
 
 class _Stdin:
@@ -47,9 +158,21 @@ class NetgearClient:
     # hands back instead: an error redirect names an error target.
     _ERROR_REDIRECT_RE = re.compile(r"error|err_|fail", re.IGNORECASE)
 
-    def __init__(self, admin_url, iface, cookie_jar, curl_bin="curl",
-                 timeout_s=10.0, runner=subprocess.run):
-        self.admin_url = admin_url.rstrip("/")
+    def __init__(self, admin_url: AdminUrls, iface: str, cookie_jar: str,
+                 curl_bin: str = "curl", timeout_s: float = 10.0,
+                 runner: Callable[..., Any] = subprocess.run,
+                 discover: Optional[Callable[[], List[str]]] = None):
+        # admin_url: one URL or a list (see normalize_admin_urls). self.admin_url
+        # is the one in use: the last that answered, else the first configured.
+        # discover, if given, names more addresses to try once every configured
+        # one has failed (production passes discover_admin_urls for the iface).
+        self.admin_urls = normalize_admin_urls(admin_url)
+        self.admin_url = self.admin_urls[0]
+        self.discover = discover
+        self._unreachable = False
+        # The address the last successful login() was made at (None: no
+        # login). The session cookie belongs to that host only.
+        self._login_base: Optional[str] = None
         self.iface = iface
         self.cookie_jar = cookie_jar
         self.curl_bin = curl_bin
@@ -93,8 +216,52 @@ class NetgearClient:
             log.warning("cookie jar %s not removable: %s — login may read "
                         "back a stale session", self.cookie_jar, e)
 
-    def fetch_model(self):
-        out = self._curl(["-L", f"{self.admin_url}/api/model.json?internalapi=1"])
+    def fetch_model(self) -> Any:
+        """model.json from the address in use; if it does not answer, from the
+        other configured addresses, then discovered ones, sticking with the
+        first that answers. None when none does."""
+        model = self._fetch_model_at(self.admin_url)
+        if model is not None:
+            self._note_reachable(self.admin_url)
+            return model
+        tried = [self.admin_url]
+        for base in self._fallbacks():
+            if base in tried:
+                continue
+            tried.append(base)
+            model = self._fetch_model_at(base)
+            if model is not None:
+                log.warning("hotspot admin UI answered at %s, not at %s; using "
+                            "it%s", base, self.admin_url,
+                            "" if base in self.admin_urls else
+                            " (found on the link: add it to admin_url)")
+                self.admin_url = base
+                self._note_reachable(base)
+                return model
+        if not self._unreachable:
+            self._unreachable = True
+            log.warning("hotspot admin UI unreachable at %s", ", ".join(tried))
+        return None
+
+    def _fallbacks(self) -> Iterator[str]:
+        yield from self.admin_urls
+        if self.discover is None:
+            return
+        try:
+            found = self.discover()
+        except Exception as e:  # noqa: BLE001 — discovery is best effort
+            log.warning("admin address discovery failed: %s", e)
+            return
+        for url in found:
+            yield url.rstrip("/")
+
+    def _note_reachable(self, base: str) -> None:
+        if self._unreachable:
+            self._unreachable = False
+            log.info("hotspot admin UI reachable again at %s", base)
+
+    def _fetch_model_at(self, base: str) -> Any:
+        out = self._curl(["-L", f"{base}/api/model.json?internalapi=1"])
         if out is None:
             return None
         try:
@@ -126,8 +293,9 @@ class NetgearClient:
                                   f"{self.admin_url}/Forms/config"],
                           stdin_data=stdin_data)
 
-    def login(self, password) -> bool:
+    def login(self, password: str) -> bool:
         self._reset_cookies()
+        self._login_base = None
         token, _ = self._sec_token()
         if token is None:
             return False
@@ -140,7 +308,10 @@ class NetgearClient:
             return False
         m = self.fetch_model()
         role = (m or {}).get("session", {}).get("userRole")
-        return role == "Admin"
+        if role != "Admin":
+            return False
+        self._login_base = self.admin_url
+        return True
 
     def reboot_ex(self) -> str:
         """Reboot the hotspot, distinguishing the three outcomes a caller must
@@ -161,6 +332,14 @@ class NetgearClient:
         if token is None:
             # We never got a token, so no restart was POSTed. Nothing was sent.
             log.warning("reboot: no security token — restart was NOT sent")
+            return REBOOT_NOT_POSTED
+        if self._login_base is not None and self.admin_url != self._login_base:
+            # The token came from another address than the one logged in at:
+            # the hotspot moved mid-attempt. That host holds no session for
+            # us, so a restart POSTed there would run as Guest and could read
+            # back as accepted while nothing rebooted. Send nothing.
+            log.warning("reboot: admin UI moved from %s to %s after login — "
+                        "restart was NOT sent", self._login_base, self.admin_url)
             return REBOOT_NOT_POSTED
         redirect = self._post_config(token, [("general.shutdown", "restart")])
         # Always log the redirect: this device's reboot response has never been

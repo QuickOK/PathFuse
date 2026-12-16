@@ -3,7 +3,7 @@
   "peer_iface": "wan2",
   "sbfd_state_path": "/run/sbfd/state.json",
   "state_max_age_s": 30,
-  "admin_url": "http://192.0.2.1",
+  "admin_url": ["http://192.0.2.1", "http://192.0.2.2"],
   "secret_path": "/etc/sbfd-ctl/hotspot-admin.secret",
   "poll_interval_s": 30,
   "dwell_s": 600,

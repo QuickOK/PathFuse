@@ -42,12 +42,13 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import notify as notify_mod
 from netgear_api import (  # noqa: F401 — re-exported: tests and callers use
     NetgearClient, _Stdin,  # the hotspot_watchdog namespace for these names
-    REBOOT_NOT_POSTED, REBOOT_UNKNOWN, REBOOT_CONFIRMED)
+    REBOOT_NOT_POSTED, REBOOT_UNKNOWN, REBOOT_CONFIRMED, is_rfc1918,
+    AdminUrls, describe_admin_urls, discover_admin_urls, normalize_admin_urls)
 
 log = logging.getLogger("hotspot_watchdog")
 
@@ -68,23 +69,6 @@ EXIT_ATTEMPTED_UNKNOWN = 3
 # -- Samplers -----------------------------------------------------------------
 
 
-def is_rfc1918(ip: str) -> bool:
-    """True for the three RFC1918 blocks (10/8, 172.16/12, 192.168/16).
-
-    Written as integer octet tests rather than ip_network literals because the
-    repo's push gate rejects IP literals outside the RFC-reserved example
-    ranges. Deliberately NOT ipaddress.is_private: that also matches the
-    100.64/10 shared-address block, which is exactly what a healthy cellular
-    WAN gets from carrier-grade NAT — treating it as "private" would reboot a
-    working link."""
-    parts = ip.split(".")
-    if len(parts) != 4:
-        return False
-    try:
-        a, b = int(parts[0]), int(parts[1])
-    except ValueError:
-        return False
-    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
 
 
 def parse_wan_ipv4(ip_json: str, iface: str):
@@ -315,7 +299,7 @@ class WdConfig:
     peer_iface: str
     sbfd_state_path: str
     state_max_age_s: float
-    admin_url: str
+    admin_url: AdminUrls   # one URL, or one per hotspot mode, tried in order
     secret_path: str
     poll_interval_s: float
     dwell_s: float
@@ -350,6 +334,7 @@ def load_config(path: str) -> WdConfig:
         notify_bin=raw.get("notify_bin", notify_mod.DEFAULT_COMMAND),
         dry_run=bool(raw.get("dry_run", True)),
     )
+    normalize_admin_urls(cfg.admin_url)   # ValueError on a bad admin_url
     # Finiteness FIRST: json.loads accepts the barewords NaN and Infinity, and
     # every comparison against NaN is False — so a NaN dwell_s sails straight
     # through a `<= 0` check and then makes `now - unusable_since < dwell_s`
@@ -417,7 +402,8 @@ class Executor:
             return
         if model is None:
             self._notify("hotspot reboot API error", "high",
-                         f"admin UI unreachable at {self.cfg.admin_url} "
+                         f"admin UI unreachable at "
+                         f"{describe_admin_urls(self.cfg.admin_url, self.cfg.iface)} "
                          f"(no HTTP response)")
             return
         pw = _read_secret(self.cfg.secret_path)
@@ -495,7 +481,17 @@ def take_sample(cfg, now) -> Sample:
                   peer_bfd_up=peer_up, wan_carrier=read_carrier(cfg.iface))
 
 
-def _scheduled_reboot_verbose(cfg: WdConfig, client, now: float):
+def _peer_refusal(cfg: WdConfig, now: float) -> Optional[str]:
+    """Why the peer WAN rules a reboot out (not known to be UP), else None."""
+    _wan_up, peer_up = read_bfd_states(cfg.sbfd_state_path, cfg.iface,
+                                       cfg.peer_iface, now, cfg.state_max_age_s)
+    if peer_up is not True:
+        return (f"peer {cfg.peer_iface} is not UP (={peer_up}) — "
+                f"refusing to disturb the last standing WAN")
+    return None
+
+
+def _scheduled_reboot_verbose(cfg: WdConfig, client: Any, now: float):
     """Implementation shared by scheduled_reboot() and the CLI. Returns
     (issued, reason, code) where `code` is the --scheduled-reboot exit code
     documented in the module docstring: EXIT_ISSUED, EXIT_UNTOUCHED,
@@ -519,19 +515,18 @@ def _scheduled_reboot_verbose(cfg: WdConfig, client, now: float):
         licence to go and reboot the other WAN while this one is on its way
         down. So: EXIT_ATTEMPTED_UNKNOWN, and let the link settle it.
     """
+    t0 = time.monotonic()
     if read_carrier(cfg.iface) is False:
         return (False, f"{cfg.iface} has no carrier — admin API unreachable",
                 EXIT_SKIPPED)
-    _wan_up, peer_up = read_bfd_states(cfg.sbfd_state_path, cfg.iface,
-                                       cfg.peer_iface, now, cfg.state_max_age_s)
-    if peer_up is not True:
-        return (False, (f"peer {cfg.peer_iface} is not UP (={peer_up}) — "
-                        f"refusing to disturb the last standing WAN"),
-                EXIT_SKIPPED)
+    refusal = _peer_refusal(cfg, now)
+    if refusal is not None:
+        return False, refusal, EXIT_SKIPPED
     if cfg.dry_run:
         return False, "dry-run: would reboot", EXIT_SKIPPED
     if client.fetch_model() is None:
-        return (False, f"admin UI unreachable at {cfg.admin_url}",
+        return (False, f"admin UI unreachable at "
+                       f"{describe_admin_urls(cfg.admin_url, cfg.iface)}",
                 EXIT_UNTOUCHED)
     pw = _read_secret(cfg.secret_path)
     if pw is None:
@@ -539,13 +534,21 @@ def _scheduled_reboot_verbose(cfg: WdConfig, client, now: float):
                 EXIT_UNTOUCHED)
     if not client.login(pw):
         return False, "login rejected — check the admin secret", EXIT_UNTOUCHED
+    # Check the peer again: reaching the admin UI can take tens of seconds when
+    # it has to fail over between addresses, and the peer may have dropped in
+    # that time. Judge the state at the time NOW (start time + time spent), or a
+    # state file that went stale meanwhile would still look fresh. This narrows
+    # the window; nothing can close it completely.
+    refusal = _peer_refusal(cfg, now + (time.monotonic() - t0))
+    if refusal is not None:
+        return False, refusal, EXIT_SKIPPED
     outcome = client.reboot_ex()
     if outcome == REBOOT_NOT_POSTED:
         # The restart never left this box, so wan1 is exactly where it was. Say
         # so plainly: the caller would otherwise spend the whole recovery
         # deadline watching for a carrier drop that can never come.
-        return (False, "no security token — the restart was never sent",
-                EXIT_UNTOUCHED)
+        return (False, "the restart was never sent (no security token, or the "
+                       "admin UI moved after login)", EXIT_UNTOUCHED)
     if outcome == REBOOT_UNKNOWN:
         return (False, "reboot POST was attempted but its outcome is UNKNOWN "
                        "(no usable response) — the hotspot may well have taken "
@@ -554,7 +557,7 @@ def _scheduled_reboot_verbose(cfg: WdConfig, client, now: float):
     return True, "reboot issued", EXIT_ISSUED
 
 
-def scheduled_reboot(cfg: WdConfig, client, now: float) -> Tuple[bool, str]:
+def scheduled_reboot(cfg: WdConfig, client: Any, now: float) -> Tuple[bool, str]:
     """One-shot, guarded reboot for the daily maintenance window.
 
     Deliberately does NOT read or write the daemon's policy state: a scheduled
@@ -600,7 +603,8 @@ def main():
     args = ap.parse_args()
     cfg = load_config(args.config)
     client = NetgearClient(cfg.admin_url, cfg.iface,
-                           "/run/hotspot-watchdog/cookies.txt")
+                           "/run/hotspot-watchdog/cookies.txt",
+                           discover=lambda: discover_admin_urls(cfg.iface))
 
     if args.once:
         s = take_sample(cfg, time.time())
@@ -634,7 +638,8 @@ def main():
         # somewhere for curl -c to persist the login cookie.
         Path("/run/hotspot-watchdog").mkdir(parents=True, exist_ok=True)
         sc = NetgearClient(cfg.admin_url, cfg.iface,
-                           "/run/hotspot-watchdog/cookies-scheduled.txt")
+                           "/run/hotspot-watchdog/cookies-scheduled.txt",
+                           discover=lambda: discover_admin_urls(cfg.iface))
         _issued, reason, code = _scheduled_reboot_verbose(
             cfg, sc, time.time())
         print(reason)
