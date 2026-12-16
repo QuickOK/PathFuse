@@ -125,6 +125,13 @@ should not be committed to the repo. `install.sh` does not manage them; you plac
   secret): `{"admin_url": "http://192.0.2.1", "secret_path":
   "/etc/sbfd-ctl/hotspot-admin.secret"}`. All other keys have defaults
   (`iface` wan1, 2 s poll, state to /run/sbfd-ctl/cell_telemetry.json); the optional `handoff` sub-object (4 s window, 15 s rate limit) can be disabled with `"handoff": {"enabled": false}`.
+- **`admin_url` in both files may be a list**, tried in order, and the daemons stick with
+  whichever address answered last. The hotspot serves its admin UI at a different address in
+  each mode: in NAT mode at its LAN gateway address, in IP passthrough at a separate management
+  address. List one per mode, e.g. `["http://192.0.2.1", "http://192.0.2.2"]`, so a mode flip
+  needs no config edit. If none answers, the daemons also try the private addresses the kernel
+  shows for the hotspot on `iface` (a private default gateway, or a private neighbour with the
+  gateway's link-layer address) and log `add it to admin_url` when one of those works.
   Cross-config coupling: the collector's `handoff.window_s` must stay ≤ the controller's `cell_telemetry.handoff_ttl_s` (default 30 s) or the sanity TTL will truncate windows before they finish.
 
 ## 5. Start services — order matters

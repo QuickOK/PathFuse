@@ -1,6 +1,7 @@
 import json as _json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import hotspot_watchdog as W
 
@@ -624,7 +625,7 @@ def sched_cfg(tmp_path, **kw):
             "a": {"iface": "wan1", "state": "DOWN"},
             "b": {"iface": "wan2", "state": "UP"},
         }}))
-    base = dict(iface="wan1", peer_iface="wan2", sbfd_state_path=str(state),
+    base: dict[str, Any] = dict(iface="wan1", peer_iface="wan2", sbfd_state_path=str(state),
                 state_max_age_s=30, admin_url="http://192.0.2.1",
                 secret_path=str(secret), poll_interval_s=30, dwell_s=600,
                 grace_s=600, max_reboots_per_episode=3, holdoff_s=7200,

@@ -95,7 +95,7 @@ def atomic_write_json(path, obj):
 
 @dataclass
 class CtCfg:
-    admin_url: str
+    admin_url: netgear_api.AdminUrls   # one URL, or one per hotspot mode
     iface: str = "wan1"
     cookie_jar: str = "/run/cell-telemetry/cookies.txt"
     secret_path: Optional[str] = None
@@ -131,6 +131,7 @@ def load_config(path):
         handoff_loss_spike_pct=float(h.get("loss_spike_pct", 2.0)),
         sbfd_state_path=h.get("sbfd_state_path", "/run/sbfd/state.json"),
     )
+    netgear_api.normalize_admin_urls(cfg.admin_url)   # ValueError if bad
     if cfg.poll_interval_s <= 0:
         raise ValueError("poll_interval_s must be > 0")
     if cfg.login_backoff_s < 0:
@@ -299,10 +300,12 @@ def write_handoff(path, now, window_s, reason):
                              "reason": reason})
 
 
-def run(cfg, stop_event=None):
+def run(cfg: CtCfg, stop_event: Optional[threading.Event] = None) -> None:
     if stop_event is None:
         stop_event = threading.Event()
-    client = netgear_api.NetgearClient(cfg.admin_url, cfg.iface, cfg.cookie_jar)
+    client = netgear_api.NetgearClient(
+        cfg.admin_url, cfg.iface, cfg.cookie_jar,
+        discover=lambda: netgear_api.discover_admin_urls(cfg.iface))
     last_login_ts = None
     detector = HandoffDetector(cfg)
     while not stop_event.is_set():
