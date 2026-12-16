@@ -170,6 +170,9 @@ class NetgearClient:
         self.admin_url = self.admin_urls[0]
         self.discover = discover
         self._unreachable = False
+        # The address the last successful login() was made at (None: no
+        # login). The session cookie belongs to that host only.
+        self._login_base: Optional[str] = None
         self.iface = iface
         self.cookie_jar = cookie_jar
         self.curl_bin = curl_bin
@@ -290,8 +293,9 @@ class NetgearClient:
                                   f"{self.admin_url}/Forms/config"],
                           stdin_data=stdin_data)
 
-    def login(self, password) -> bool:
+    def login(self, password: str) -> bool:
         self._reset_cookies()
+        self._login_base = None
         token, _ = self._sec_token()
         if token is None:
             return False
@@ -304,7 +308,10 @@ class NetgearClient:
             return False
         m = self.fetch_model()
         role = (m or {}).get("session", {}).get("userRole")
-        return role == "Admin"
+        if role != "Admin":
+            return False
+        self._login_base = self.admin_url
+        return True
 
     def reboot_ex(self) -> str:
         """Reboot the hotspot, distinguishing the three outcomes a caller must
@@ -325,6 +332,14 @@ class NetgearClient:
         if token is None:
             # We never got a token, so no restart was POSTed. Nothing was sent.
             log.warning("reboot: no security token — restart was NOT sent")
+            return REBOOT_NOT_POSTED
+        if self._login_base is not None and self.admin_url != self._login_base:
+            # The token came from another address than the one logged in at:
+            # the hotspot moved mid-attempt. That host holds no session for
+            # us, so a restart POSTed there would run as Guest and could read
+            # back as accepted while nothing rebooted. Send nothing.
+            log.warning("reboot: admin UI moved from %s to %s after login — "
+                        "restart was NOT sent", self._login_base, self.admin_url)
             return REBOOT_NOT_POSTED
         redirect = self._post_config(token, [("general.shutdown", "restart")])
         # Always log the redirect: this device's reboot response has never been

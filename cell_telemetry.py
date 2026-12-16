@@ -111,7 +111,7 @@ class CtCfg:
     handoff_enabled: bool = True
 
 
-def load_config(path):
+def load_config(path: str) -> CtCfg:
     with open(path) as f:
         raw = json.load(f)
     h = raw.get("handoff") or {}
