@@ -179,11 +179,13 @@
           </div>
         </div>
 
-        <div class="ctl-actions">
-          <button id="apply" class="btn-apply">Apply</button>
-          <label class="ctl-check"><input type="checkbox" id="persist"><span>Persist across reboot</span></label>
+        <div class="apply-dock" id="apply-dock">
+          <div class="ctl-actions">
+            <button id="apply" class="btn-apply">Apply</button>
+            <label class="ctl-check"><input type="checkbox" id="persist"><span>Persist across reboot</span></label>
+          </div>
+          <div id="apply-status" class="apply-status" role="status" aria-live="polite"></div>
         </div>
-        <div id="apply-status" class="apply-status"></div>
 
         <div class="ctl-block dynamic-readout" id="dynamic-readout" hidden>
           <div class="ctl-label">Dynamic state</div>

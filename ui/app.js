@@ -1712,6 +1712,7 @@ async function apply(){
     }
     lastApplyAt = Date.now();
     dirtyFields.clear();
+    markPending();
     status.textContent = "applied";
     status.className = "apply-status ok";
   } catch (e){
@@ -1731,10 +1732,23 @@ function escapeHtml(s){
 }
 
 /* ---------- wire ---------- */
+/* Outline the floating Apply dock while edits are waiting to be applied. */
+function markPending(){
+  const dock = $("#apply-dock");
+  if (!dock) return;
+  const pending = dirtyFields.size > 0;
+  dock.classList.toggle("pending", pending);
+  const status = $("#apply-status");
+  if (pending && status && !status.classList.contains("err")){
+    status.textContent = "unapplied changes";
+    status.className = "apply-status";
+  }
+}
 $("#apply").addEventListener("click", apply);
 $$(FORM_SELECTOR).forEach(el => {
   el.addEventListener("change", () => {
     dirtyFields.add(fieldKey(el));
+    markPending();
     if (el.name === "fec_mode"){
       const fixedSel = $("#fec-fixed-ratio");
       const floorSel = $("#fec-floor-ratio");
@@ -1758,7 +1772,7 @@ $$(FORM_SELECTOR).forEach(el => {
       if (hs) hs.disabled = el.value !== "on";
     }
   });
-  el.addEventListener("input",  () => { dirtyFields.add(fieldKey(el)); });
+  el.addEventListener("input",  () => { dirtyFields.add(fieldKey(el)); markPending(); });
 });
 
 ["c2r", "r2c"].forEach(dir => {
